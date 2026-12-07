@@ -691,13 +691,13 @@ def _reduce_middle(inp, dim, keepdim):
     return out
 
 
-def logsumexp(inp, dim, keepdim=False):
-    logger.debug("GEMS_KUNLUNXIN LOGSUMEXP")
-
+def _logsumexp(inp, dim, keepdim=False):
     if isinstance(dim, (list, tuple)):
         if len(dim) == 0:
             # Empty dim list means no reduction, just return the input.
-            return inp.clone()
+            from flag_gems.ops.clone import clone as _tree_clone
+
+            return _tree_clone(inp)
         if len(dim) != 1:
             # Multi-dim reduction: fold single-dim reductions (innermost
             # first so the dim indices stay valid), same as the generic
@@ -705,7 +705,7 @@ def logsumexp(inp, dim, keepdim=False):
             sorted_dims = sorted([d % inp.ndim for d in dim], reverse=True)
             result = inp
             for d in sorted_dims:
-                result = logsumexp(result, d, keepdim=True)
+                result = _logsumexp(result, d, keepdim=True)
             if not keepdim:
                 for d in sorted(sorted_dims, reverse=True):
                     result = result.squeeze(d)
@@ -714,6 +714,15 @@ def logsumexp(inp, dim, keepdim=False):
 
     assert dim >= -inp.ndim and dim < inp.ndim, "Invalid dim"
     dim = dim % inp.ndim
+
+    # Empty reduction axis: every output element is -inf and the gradient is an
+    # empty tensor. Handled before the shape arithmetic below (M = numel // N
+    # would divide by zero).
+    if inp.numel() == 0:
+        shape = list(inp.shape)
+        shape[dim] = 1
+        out = torch.full(shape, float("-inf"), dtype=inp.dtype, device=inp.device)
+        return out if keepdim else out.squeeze(dim)
 
     N = inp.shape[dim]
     K = 1
@@ -730,7 +739,9 @@ def logsumexp(inp, dim, keepdim=False):
     M = 1
     for i in range(dim):
         M *= inp.shape[i]
-    inp = inp.contiguous()
+    from flag_gems.ops.contiguous import contiguous as _tree_contiguous
+
+    inp = _tree_contiguous(inp)
     shape = list(inp.shape)
     shape[dim] = 1
 
@@ -740,3 +751,299 @@ def logsumexp(inp, dim, keepdim=False):
     if not keepdim:
         out = out.squeeze(dim=dim)
     return out
+
+
+# ---------------------------------------------------------------------------
+# First-order backward: ``d/dx logsumexp(x) = exp(x - logsumexp(x))``.
+# The gradient is elementwise, so it only needs the saved keepdim ``out`` and
+# the incoming gradient, both broadcast over the reduced axis. Each program
+# covers a contiguous run of the input, so its cost is dominated by the bytes
+# per program: the tile is sized from a target program count (and capped to
+# stay in the wide-block tier) rather than from a fixed element count.
+# ---------------------------------------------------------------------------
+_LSE_BWD_MIN_BLOCK = 128
+_LSE_BWD_MIN_PROGRAM_ELEMS = 1024
+_LSE_BWD_INNER_BLOCK_ELEMS = 131072
+_LSE_BWD_MID_BLOCK_ELEMS = 65536
+_LSE_BWD_TARGET_PROGRAMS = 128
+_LSE_BWD_MAX_INNER_N = 8192
+_LSE_BWD_MAX_MID_K = 65536
+# The fast kernels address with int32 offsets, like the generic elementwise
+# kernels do before their row base is widened; above this element count the
+# common-tree backward (int64 addresses) is used instead.
+_LSE_BWD_MAX_INT32_ELEMS = 1 << 31
+# Below this row count the one-program-per-(row, k-block) loop leaves the device
+# under-populated, so the autotuned generic non-inner kernel is used instead.
+_LSE_BWD_STRIDED_MIN_ROWS = 512
+
+
+@triton.jit
+def klx_lse_bwd_inner_kernel(
+    grad_out_ptr,
+    inp_ptr,
+    out_ptr,
+    grad_in_ptr,
+    R,
+    N: tl.constexpr,
+    TILE_R: tl.constexpr,
+    NEED_MASK: tl.constexpr,
+):
+    """Gradient of an innermost reduction: rows are reduced along ``N``."""
+    pid = tl.program_id(0)
+    row0 = pid * TILE_R
+    idx = tl.arange(0, TILE_R * N)
+    rows = row0 + idx // N
+    offs = row0 * N + idx
+    if NEED_MASK:
+        row_mask = rows < R
+        out = tl.load(out_ptr + rows, mask=row_mask, other=0.0)
+        grad_out = tl.load(grad_out_ptr + rows, mask=row_mask, other=0.0)
+        inp = tl.load(inp_ptr + offs, mask=row_mask, other=0.0)
+    else:
+        out = tl.load(out_ptr + rows)
+        grad_out = tl.load(grad_out_ptr + rows)
+        inp = tl.load(inp_ptr + offs)
+    grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
+    if NEED_MASK:
+        tl.store(grad_in_ptr + offs, grad_in, mask=rows < R)
+    else:
+        tl.store(grad_in_ptr + offs, grad_in)
+
+
+@triton.jit
+def klx_lse_bwd_mid_kernel(
+    grad_out_ptr,
+    inp_ptr,
+    out_ptr,
+    grad_in_ptr,
+    N,
+    K: tl.constexpr,
+    TILE_N: tl.constexpr,
+):
+    """Gradient of a non-innermost reduction, ``K`` innermost columns.
+
+    ``TILE_N`` consecutive rows share one broadcast ``out``/``grad_out`` row
+    (``TILE_N`` divides ``N``), so the whole tile is a contiguous 1D block.
+    """
+    m = tl.program_id(0)
+    nb = tl.program_id(1)
+    base = (m * N + nb * TILE_N) * K
+    idx = tl.arange(0, TILE_N * K)
+    cols = idx % K
+    out = tl.load(out_ptr + m * K + cols)
+    grad_out = tl.load(grad_out_ptr + m * K + cols)
+    inp = tl.load(inp_ptr + base + idx)
+    grad_in = grad_out * tl.exp((inp - out).to(tl.float32)).to(grad_out.dtype)
+    tl.store(grad_in_ptr + base + idx, grad_in)
+
+
+def _pow2(value):
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def _floor_pow2(value):
+    return 1 << (value.bit_length() - 1) if value > 0 else 0
+
+
+# Per-(shape, dtype-free) launch plans, so a steady-state call only allocates
+# the gradient and issues one launch. The plan stores the bound launcher
+# (``kernel[grid]``) next to the tile; both only depend on the geometry.
+_LSE_BWD_PLANS = {}
+
+
+def _lse_bwd_inner_plan(M, N):
+    key = (0, M, N)
+    plan = _LSE_BWD_PLANS.get(key)
+    if plan is not None:
+        return plan
+    plan = False
+    if _pow2(N) and N <= _LSE_BWD_MAX_INNER_N:
+        tile_r = max(_LSE_BWD_MIN_PROGRAM_ELEMS // N, M // _LSE_BWD_TARGET_PROGRAMS)
+        tile_r = max(1, min(tile_r, _LSE_BWD_INNER_BLOCK_ELEMS // N))
+        tile_r = min(tile_r, M)
+        tile_r = _floor_pow2(tile_r)
+        while tile_r > 1 and M % tile_r:
+            tile_r //= 2
+        if tile_r >= 1 and tile_r * N >= _LSE_BWD_MIN_BLOCK and M % tile_r == 0:
+            plan = (klx_lse_bwd_inner_kernel[(M // tile_r,)], tile_r)
+    _LSE_BWD_PLANS[key] = plan
+    return plan
+
+
+def _lse_bwd_mid_plan(M, N, K):
+    key = (1, M, N, K)
+    plan = _LSE_BWD_PLANS.get(key)
+    if plan is not None:
+        return plan
+    plan = False
+    if _pow2(K) and K <= _LSE_BWD_MAX_MID_K:
+        tile_n = _LSE_BWD_MID_BLOCK_ELEMS // K
+        tile_n = max(1, min(tile_n, N, _LSE_BWD_INNER_BLOCK_ELEMS // K))
+        tile_n = _floor_pow2(tile_n)
+        while tile_n > 1 and N % tile_n:
+            tile_n //= 2
+        if tile_n >= 1 and tile_n * K >= _LSE_BWD_MIN_BLOCK and N % tile_n == 0:
+            plan = (klx_lse_bwd_mid_kernel[(M, N // tile_n)], tile_n)
+    _LSE_BWD_PLANS[key] = plan
+    return plan
+
+
+def _lse_bwd_inner(inp, out, grad_out, grad_in, M, N):
+    plan = _lse_bwd_inner_plan(M, N)
+    if plan:
+        runner, tile_r = plan
+        runner(
+            grad_out,
+            inp,
+            out,
+            grad_in,
+            M,
+            N=N,
+            TILE_R=tile_r,
+            NEED_MASK=0,
+            num_warps=8,
+        )
+        return
+
+    from flag_gems.ops.logsumexp import logsumexp_backward_kernel_inner
+
+    block_n = min(1024, max(64, triton.next_power_of_2(N)))
+    grid = (M, triton.cdiv(N, block_n))
+    logsumexp_backward_kernel_inner[grid](
+        grad_out,
+        inp,
+        out,
+        grad_in,
+        N,
+        BLOCK_N=block_n,
+        num_warps=4,
+    )
+
+
+def _lse_bwd_mid(inp, out, grad_out, grad_in, M, N, K):
+    plan = _lse_bwd_mid_plan(M, N, K)
+    if plan:
+        runner, tile_n = plan
+        runner(
+            grad_out,
+            inp,
+            out,
+            grad_in,
+            N,
+            K=K,
+            TILE_N=tile_n,
+            num_warps=8,
+        )
+        return
+
+    from flag_gems.ops.logsumexp import (
+        logsumexp_backward_kernel_non_inner,
+        logsumexp_backward_kernel_strided_loop,
+    )
+
+    if M >= _LSE_BWD_STRIDED_MIN_ROWS:
+        block_k = min(256, triton.next_power_of_2(K))
+        grid = (M, triton.cdiv(K, block_k))
+        logsumexp_backward_kernel_strided_loop[grid](
+            grad_out,
+            inp,
+            out,
+            grad_in,
+            N,
+            K,
+            BLOCK_N=8,
+            BLOCK_K=block_k,
+            num_warps=4,
+        )
+    else:
+        grid = lambda meta: (
+            M,
+            triton.cdiv(K, meta["BLOCK_K"]),
+            triton.cdiv(N, meta["BLOCK_N"]),
+        )
+        logsumexp_backward_kernel_non_inner[grid](
+            grad_out,
+            inp,
+            out,
+            grad_in,
+            N,
+            K,
+        )
+
+
+def _lse_backward_block(grad_out, inp, out, dim):
+    N = inp.shape[dim]
+    if inp.numel() == 0:
+        return torch.empty_like(inp)
+    if inp.numel() > _LSE_BWD_MAX_INT32_ELEMS:
+        from flag_gems.ops.logsumexp import _backward_block as _tree_backward_block
+
+        return _tree_backward_block(grad_out, inp, out, dim)
+    grad_in = torch.empty_like(inp)
+    M = 1
+    for i in range(dim):
+        M *= inp.shape[i]
+    K = inp.numel() // M // N
+    with torch_device_fn.device(inp.device):
+        if K > 1:
+            _lse_bwd_mid(inp, out, grad_out, grad_in, M, N, K)
+        else:
+            _lse_bwd_inner(inp, out, grad_out, grad_in, M, N)
+    return grad_in
+
+
+class _LogSumExp(torch.autograd.Function):
+    """Autograd bridge that keeps the backend forward kernels.
+
+    The forward runs the backend reduction kernels unchanged. With
+    ``d/dx logsumexp(x) = exp(x - logsumexp(x))`` the backward is a single
+    elementwise pass instead of a second reduction.
+    """
+
+    @staticmethod
+    def forward(ctx, inp, dims, keepdim):
+        from flag_gems.ops.contiguous import contiguous as _tree_contiguous
+
+        contiguous = _tree_contiguous(inp)
+        out = _logsumexp(contiguous, dims, keepdim=True)
+        ctx.dims = dims
+        ctx.keepdim = keepdim
+        ctx.save_for_backward(contiguous, out)
+        if keepdim:
+            return out
+        for reduced in sorted(dims, reverse=True):
+            out = out.squeeze(reduced)
+        return out
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        if not ctx.needs_input_grad[0]:
+            return None, None, None
+        from flag_gems.ops.logsumexp import _backward_multi_axis, _broadcast_keepdim
+
+        contiguous, out = ctx.saved_tensors
+        grad_out, out = _broadcast_keepdim(grad_out, out, ctx.dims, ctx.keepdim)
+        if len(ctx.dims) == 1:
+            grad_in = _lse_backward_block(grad_out, contiguous, out, ctx.dims[0])
+        else:
+            grad_in = _backward_multi_axis(grad_out, contiguous, out, ctx.dims)
+        return grad_in, None, None
+
+
+def logsumexp(inp, dim, keepdim=False):
+    logger.debug("GEMS_KUNLUNXIN LOGSUMEXP")
+
+    dims = tuple(dim) if isinstance(dim, (list, tuple)) else (dim,)
+    normalized = []
+    for axis in dims:
+        if not -inp.ndim <= axis < inp.ndim:
+            raise IndexError(f"Dimension out of range: {axis}")
+        axis %= inp.ndim
+        if axis in normalized:
+            raise RuntimeError(f"dim {axis} appears multiple times in the list of dims")
+        normalized.append(axis)
+
+    if normalized and torch.is_grad_enabled() and inp.requires_grad:
+        return _LogSumExp.apply(inp, tuple(normalized), keepdim)
+
+    return _logsumexp(inp, dim, keepdim)
